@@ -4,10 +4,23 @@
  */
 
 "use client";
-import { FFmpeg } from "@ffmpeg/ffmpeg";
-import { toBlobURL, fetchFile } from "@ffmpeg/util";
-import { MediaFile } from "./types";
+import type { FFmpeg } from "@ffmpeg/ffmpeg";
+import type { ConversionProgress, MediaFile } from "./types";
 import { getFileExtension } from "./utils";
+
+// The browser refuses these files if they don't match their hash, so a changed or
+// compromised copy on the CDN can't run. Update the hashes together with the version.
+const ENGINE_URL = "https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd";
+const ENGINE_CORE = {
+  name: "ffmpeg-core.js",
+  type: "text/javascript",
+  integrity: "sha384-sKfkiFtvUk+vexk+0EUhEh366190/4WpgUAsUvaxEfyg7+E1Zt5Y5hrsU808g8Q9",
+};
+const ENGINE_WASM = {
+  name: "ffmpeg-core.wasm",
+  type: "application/wasm",
+  integrity: "sha384-U1VDhkPYrM3wTCT4/vjSpSsKqG/UjljYrYCI4hBSJ02svbCkxuCi6U6u/peg5vpW",
+};
 
 // FFmpeg output options for each target format.
 
@@ -75,37 +88,88 @@ const CANVAS_FORMATS: Record<string, { mimeType: string; quality?: number }> = {
   webp: { mimeType: "image/webp", quality: 0.8 },
 };
 
-/**
- * Loads and initializes FFmpeg with core and WASM files
- * @returns {Promise<FFmpeg>} Initialized FFmpeg instance
- */
-export async function loadFfmpeg(): Promise<FFmpeg> {
+// Formats without transparency. Transparent areas are filled with white instead of black.
+const OPAQUE_FORMATS = new Set(["jpg", "jpeg", "bmp"]);
+
+interface ConversionOptions {
+  signal: AbortSignal; // Aborting stops FFmpeg; the conversion then rejects
+  onProgress: (progress: ConversionProgress) => void;
+}
+
+async function fetchEngineFile({ name, type, integrity }: typeof ENGINE_CORE): Promise<string> {
+  const response = await fetch(`${ENGINE_URL}/${name}`, { integrity });
+  if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
+  return URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
+}
+
+// Kept after the first download, so restarting FFmpeg after a cancel is quick.
+let engineFiles: Promise<[string, string]> | null = null;
+let engine: Promise<FFmpeg> | null = null;
+
+async function startFfmpeg(): Promise<FFmpeg> {
+  engineFiles ??= Promise.all([fetchEngineFile(ENGINE_CORE), fetchEngineFile(ENGINE_WASM)]);
+  const [{ FFmpeg }, [coreURL, wasmURL]] = await Promise.all([import("@ffmpeg/ffmpeg"), engineFiles]);
   const ffmpeg = new FFmpeg();
-  const baseURL = "https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd";
-  await ffmpeg.load({
-    coreURL: await toBlobURL(`${baseURL}/ffmpeg-core.js`, "text/javascript"),
-    wasmURL: await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, "application/wasm"),
-  });
+  await ffmpeg.load({ coreURL, wasmURL });
   return ffmpeg;
 }
 
+function getFfmpeg(): Promise<FFmpeg> {
+  engine ??= startFfmpeg().catch((cause) => {
+    engine = null;
+    engineFiles = null;
+    console.error("Loading FFmpeg failed:", cause);
+    throw new Error("The converter couldn't load. Check your connection and try again.");
+  });
+  return engine;
+}
+
+/** Starts downloading FFmpeg ahead of time. A failure is reported when converting. */
+export function preloadFfmpeg(): void {
+  getFfmpeg().catch(() => {});
+}
+
+/** Settles like the promise, but rejects as soon as the signal is aborted. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 /**
- * Runs one conversion in FFmpeg. Rejects with a message that can be shown to the user;
+ * Runs one conversion in FFmpeg. Rejects with `failureMessage`, which is shown to the user;
  * the technical cause is logged to the console.
  */
 async function runFfmpeg(
-  ffmpeg: FFmpeg,
   source: Blob,
   from: string,
   to: string,
-  args: string[]
+  args: string[],
+  { signal, onProgress }: ConversionOptions,
+  failureMessage = `Couldn't convert this file to ${to.toUpperCase()}. It may be damaged, or try another format.`
 ): Promise<Blob> {
   // Fixed names, because FFmpeg gives special meaning to names like "-a.mp4" or "%d.png".
   const input = from ? `input.${from}` : "input";
   const output = `output.${to}`;
 
+  onProgress("loading");
+  const ffmpeg = await untilAborted(getFfmpeg(), signal);
+  onProgress(0);
+
+  const handleProgress = ({ progress }: { progress: number }) =>
+    onProgress(Math.min(Math.max(progress, 0), 1));
+  // FFmpeg can't be interrupted, so stop its worker. The next conversion starts a new one.
+  const stop = () => {
+    ffmpeg.terminate();
+    engine = null;
+  };
+  ffmpeg.on("progress", handleProgress);
+  signal.addEventListener("abort", stop);
+
   try {
-    await ffmpeg.writeFile(input, await fetchFile(source));
+    await ffmpeg.writeFile(input, new Uint8Array(await source.arrayBuffer()));
     const exitCode = await ffmpeg.exec(["-nostdin", "-i", input, ...args, "-y", output]);
     if (exitCode !== 0) throw new Error(`FFmpeg exited with code ${exitCode}`);
 
@@ -113,35 +177,52 @@ async function runFfmpeg(
     if (data.length === 0) throw new Error("FFmpeg produced an empty file");
     return new Blob([data]);
   } catch (cause) {
+    signal.throwIfAborted();
+    // The library rejects with a string when FFmpeg itself crashed, for example when it
+    // ran out of memory. It can't be used again after that.
+    if (typeof cause === "string") stop();
     console.error(`Converting ${from} to ${to} failed:`, cause);
-    throw new Error(
-      `Couldn't convert this file to ${to.toUpperCase()}. It may be damaged, or try another format.`
-    );
+    throw new Error(failureMessage);
   } finally {
-    // Either file may be missing if the conversion failed early.
-    await Promise.allSettled([ffmpeg.deleteFile(input), ffmpeg.deleteFile(output)]);
+    ffmpeg.off("progress", handleProgress);
+    signal.removeEventListener("abort", stop);
+    if (ffmpeg.loaded) {
+      // Either file may be missing if the conversion failed early.
+      await Promise.allSettled([ffmpeg.deleteFile(input), ffmpeg.deleteFile(output)]);
+    }
   }
 }
 
-/** Decodes an image in the browser and draws it on a canvas. */
-async function drawImage(file: File): Promise<HTMLCanvasElement> {
-  const url = URL.createObjectURL(file);
+/** Decodes an image that the browser supports. */
+async function decodeImage(source: Blob): Promise<HTMLImageElement> {
+  const url = URL.createObjectURL(source);
   try {
     const img = new Image();
     await new Promise((resolve, reject) => {
       img.onload = resolve;
-      img.onerror = () => reject(new Error("Your browser can't open this image."));
+      img.onerror = reject;
       img.src = url;
     });
-    const canvas = document.createElement("canvas");
-    canvas.width = img.width;
-    canvas.height = img.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Your browser couldn't process this image.");
-    ctx.drawImage(img, 0, 0);
-    return canvas;
+    return img;
   } finally {
     URL.revokeObjectURL(url);
+  }
+}
+
+/** Decodes any image, using FFmpeg for formats the browser can't open, such as TIFF. */
+async function openImage(file: File, options: ConversionOptions): Promise<HTMLImageElement> {
+  try {
+    return await decodeImage(file);
+  } catch {
+    const png = await runFfmpeg(
+      file,
+      getFileExtension(file.name),
+      "png",
+      ["-frames:v", "1"],
+      options,
+      "This image can't be opened. It may be damaged or in an unsupported format."
+    );
+    return decodeImage(png);
   }
 }
 
@@ -157,19 +238,29 @@ function encodeCanvas(canvas: HTMLCanvasElement, format: string): Promise<Blob> 
   });
 }
 
-async function convertImage(ffmpeg: FFmpeg, file: File, to: string): Promise<Blob> {
-  const canvas = await drawImage(file);
+async function convertImage(file: File, to: string, options: ConversionOptions): Promise<Blob> {
+  const img = await openImage(file, options);
+  const canvas = document.createElement("canvas");
+  const { width, height } = img;
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Your browser couldn't process this image.");
+  if (OPAQUE_FORMATS.has(to)) {
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.drawImage(img, 0, 0);
 
   if (to in CANVAS_FORMATS) return encodeCanvas(canvas, to);
 
   if (to === "svg") {
-    const { width, height } = canvas;
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><image href="${canvas.toDataURL("image/png")}" width="${width}" height="${height}"/></svg>`;
     return new Blob([svg], { type: "image/svg+xml" });
   }
 
   // The browser can't write the other formats, so FFmpeg encodes them from a PNG.
-  return runFfmpeg(ffmpeg, await encodeCanvas(canvas, "png"), "png", to, IMAGE_ARGS[to]);
+  return runFfmpeg(await encodeCanvas(canvas, "png"), "png", to, IMAGE_ARGS[to], options);
 }
 
 /**
@@ -177,16 +268,16 @@ async function convertImage(ffmpeg: FFmpeg, file: File, to: string): Promise<Blo
  * The caller owns the returned object URL and must revoke it.
  */
 export async function convertFile(
-  ffmpeg: FFmpeg,
-  { file, to }: MediaFile
+  { file, to }: MediaFile,
+  options: ConversionOptions
 ): Promise<{ url: string; output: string }> {
   let blob: Blob;
   if (file.type.startsWith("image/")) {
-    blob = await convertImage(ffmpeg, file, to);
+    blob = await convertImage(file, to, options);
   } else {
     // -vn drops the video track, and cover art in audio files.
     const args = to in AUDIO_ARGS ? ["-vn", ...AUDIO_ARGS[to]] : VIDEO_ARGS[to];
-    blob = await runFfmpeg(ffmpeg, file, getFileExtension(file.name), to, args);
+    blob = await runFfmpeg(file, getFileExtension(file.name), to, args, options);
   }
   return {
     url: URL.createObjectURL(blob),

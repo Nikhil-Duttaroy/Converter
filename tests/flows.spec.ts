@@ -1,3 +1,5 @@
+import { mkdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { MAX_FILE_SIZE } from "../src/lib/constants";
 import {
   card,
   chooseFormat,
@@ -6,8 +8,11 @@ import {
   corruptVideo,
   download,
   downloadButton,
+  ENGINE_URL,
   expect,
   fixture,
+  openApp,
+  serveEngine,
   test,
   upload,
 } from "./helpers";
@@ -50,16 +55,45 @@ test("a file removed during conversion stays removed", async ({ page }) => {
   await expect(card(page, "c.mp4")).toHaveCount(0);
 });
 
-test("removing a file mid-conversion doesn't block the next one", async ({ page }) => {
-  await upload(page, video("first.mp4"));
-  await chooseFormat(page, "first.mp4", "mkv");
+test("removing a file mid-conversion stops it, so the next one can start", async ({ page }) => {
+  await upload(page, fixture("video-long.mp4"));
+  await chooseFormat(page, "video-long.mp4", "mkv");
   await convertButton(page).click();
-  await card(page, "first.mp4").getByRole("button", { name: /^Remove/ }).click();
+  await expect(page.getByRole("progressbar")).toBeVisible();
+  await card(page, "video-long.mp4").getByRole("button", { name: /^Remove/ }).click();
 
   await upload(page, video("second.mp4"));
   await chooseFormat(page, "second.mp4", "mkv");
-  await convertButton(page).click(); // Waits until FFmpeg is free and the button is enabled
+  await expect(convertButton(page)).toBeEnabled({ timeout: 500 });
+  await convertButton(page).click();
   expect((await download(page, "second.mp4")).bytes.length).toBeGreaterThan(5000);
+});
+
+test("a conversion shows its progress and can be cancelled and restarted", async ({ page }) => {
+  await upload(page, [image("done.png"), copyOf("video-long.mp4", "long.mp4", "video/mp4")]);
+  await chooseFormat(page, "done.png", "webp");
+  await chooseFormat(page, "long.mp4", "mkv");
+  await convertButton(page).click();
+
+  const progress = card(page, "long.mp4").getByRole("progressbar");
+  await expect.poll(async () => Number(await progress.getAttribute("aria-valuenow"))).toBeGreaterThan(0);
+  await page.getByRole("button", { name: "Cancel" }).click();
+
+  // Finished files are kept, and the cancelled one is ready to start again.
+  await expect(downloadButton(page, "done.png")).toBeVisible();
+  await expect(card(page, "long.mp4").getByRole("combobox")).toHaveText("mkv");
+  await convertButton(page).click();
+  await expect(downloadButton(page, "long.mp4")).toBeVisible({ timeout: 20_000 });
+});
+
+test("files over the size limit are explained", async ({ page }, testInfo) => {
+  const big = testInfo.outputPath("big.mp4");
+  mkdirSync(testInfo.outputDir, { recursive: true });
+  writeFileSync(big, "");
+  truncateSync(big, MAX_FILE_SIZE + 1); // Sparse, so it takes no disk space
+  await upload(page, big);
+  await expect(page.getByRole("alert").filter({ hasText: "big.mp4 is larger than the" })).toBeVisible();
+  rmSync(big);
 });
 
 test("conversion can't be started twice", async ({ page }) => {
@@ -109,18 +143,21 @@ test("converted files are released from memory on Convert More Files", async ({ 
     };
     Object.assign(window, { liveUrls: live });
   });
-  const liveUrls = () => page.evaluate(() => (window as unknown as { liveUrls: Set<string> }).liveUrls.size);
-  await page.reload();
-  await upload(page, [image("a.png"), image("b.png")]);
-  await expect(convertButton(page)).toBeVisible();
-  const before = await liveUrls();
+  await openApp(page);
 
-  await chooseFormat(page, "a.png", "webp");
-  await chooseFormat(page, "b.png", "gif");
-  await convertButton(page).click();
-  await expect(downloadButton(page, "b.png")).toBeVisible();
-  await page.getByRole("button", { name: "Convert More Files" }).click();
-  expect(await liveUrls()).toBe(before);
+  const liveUrls: number[] = [];
+  for (let batch = 0; batch < 2; batch++) {
+    await upload(page, [image("a.png"), image("b.png")]);
+    await chooseFormat(page, "a.png", "webp");
+    await chooseFormat(page, "b.png", "gif");
+    await convertButton(page).click();
+    await expect(downloadButton(page, "b.png")).toBeVisible();
+    await page.getByRole("button", { name: "Convert More Files" }).click();
+    liveUrls.push(await page.evaluate(() => (window as unknown as { liveUrls: Set<string> }).liveUrls.size));
+  }
+  // The engine keeps its own URLs after the first batch; the files must not add any.
+  expect(liveUrls[1]).toBe(liveUrls[0]);
+  expect(liveUrls[0]).toBeLessThanOrEqual(2);
 });
 
 test("a failed file shows why, and can be converted to another format", async ({ page }) => {
@@ -136,11 +173,38 @@ test("a failed file shows why, and can be converted to another format", async ({
   await expect(downloadButton(page, "video-yuv444.mp4")).toBeVisible();
 });
 
-test("an image the browser can't open says so", async ({ page }) => {
+test("an image the browser can't open is converted by FFmpeg", async ({ page, probe }) => {
   await upload(page, fixture("image.tiff"));
   await chooseFormat(page, "image.tiff", "png");
   await convertButton(page).click();
-  await expect(card(page, "image.tiff")).toContainText("Your browser can't open this image");
+  const { bytes } = await download(page, "image.tiff");
+  expect(await probe("png", bytes)).toEqual({
+    decodes: true,
+    streams: [{ type: "video", codec: "png", width: 64, height: 64 }],
+  });
+});
+
+test("a damaged image says it can't be opened", async ({ page }) => {
+  await upload(page, { name: "bad.png", mimeType: "image/png", buffer: Buffer.from("not an image") });
+  await chooseFormat(page, "bad.png", "webp");
+  await convertButton(page).click();
+  await expect(card(page, "bad.png")).toContainText("This image can't be opened");
+});
+
+test("transparent areas become white in JPG", async ({ page }) => {
+  await upload(page, fixture("image-transparent.png"));
+  await chooseFormat(page, "image-transparent.png", "jpg");
+  await convertButton(page).click();
+  const { bytes } = await download(page, "image-transparent.png");
+  const pixel = await page.evaluate(async (base64) => {
+    const img = new Image();
+    img.src = `data:image/jpeg;base64,${base64}`;
+    await img.decode();
+    const ctx = document.createElement("canvas").getContext("2d")!;
+    ctx.drawImage(img, 0, 0);
+    return [...ctx.getImageData(5, 5, 1, 1).data];
+  }, bytes.toString("base64"));
+  expect(pixel).toEqual([255, 255, 255, 255]);
 });
 
 test("a batch where everything fails says so and can be retried", async ({ page }) => {
@@ -184,17 +248,31 @@ test("an unsupported file is explained and the upload area stays usable", async 
 });
 
 test("a converter that can't load shows an error and can be retried", async ({ page }) => {
-  const blockEngine = (route: { abort: () => Promise<void> }) => route.abort();
-  await page.route("https://unpkg.com/**", blockEngine);
-  await page.reload();
-  await upload(page, image("a.png"));
-  await expect(page.getByText("The converter couldn't load")).toBeVisible();
+  await page.route(ENGINE_URL, (route) => route.abort());
+  await upload(page, video("a.mp4"));
+  await chooseFormat(page, "a.mp4", "mkv");
+  await convertButton(page).click();
+  await expect(card(page, "a.mp4")).toContainText("The converter couldn't load");
 
-  await page.unroute("https://unpkg.com/**", blockEngine);
-  await page.getByRole("button", { name: "Try again" }).click();
+  await page.route(ENGINE_URL, serveEngine);
+  await card(page, "a.mp4").getByRole("button", { name: /^Retry/ }).click();
+  await expect(downloadButton(page, "a.mp4")).toBeVisible();
+});
+
+test("the engine is only downloaded when it is needed", async ({ page }) => {
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().startsWith("https://unpkg.com/")) requests.push(request.url());
+  });
+  await upload(page, image("a.png"));
   await chooseFormat(page, "a.png", "webp");
   await convertButton(page).click();
   await expect(downloadButton(page, "a.png")).toBeVisible();
+  expect(requests).toEqual([]);
+
+  await page.getByRole("button", { name: "Convert More Files" }).click();
+  await upload(page, video("a.mp4"));
+  await expect.poll(() => requests.length).toBe(2);
 });
 
 test("the format picker shows an audio format chosen for a video", async ({ page }) => {

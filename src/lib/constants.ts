@@ -43,4 +43,3 @@ export const extensions = {
 };
 
 export const MAX_FILE_SIZE = 2000 * 1024 * 1024; // 2GB
-export const MAX_FILE_SIZE_MB = MAX_FILE_SIZE / (1024 * 1024);

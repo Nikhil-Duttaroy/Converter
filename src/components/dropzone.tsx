@@ -1,19 +1,19 @@
 "use client";
-import ReactDropzone, { type FileRejection } from "react-dropzone";
+import { type FileRejection } from "react-dropzone";
 import { Button } from "./ui/button";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import FileCard from "./fileCard";
-import { MediaFile } from "@/lib/types";
-import { convertFile, loadFfmpeg } from "@/lib/ffmpeg";
-import { getFileExtension } from "@/lib/utils";
-import { FFmpeg } from "@ffmpeg/ffmpeg";
+import FormatPicker from "./formatPicker";
+import UploadArea from "./uploadArea";
+import type { MediaFile } from "@/lib/types";
+import { convertFile, preloadFfmpeg } from "@/lib/ffmpeg";
 import {
-  accepted_files,
-  MAX_FILE_SIZE,
-  MAX_FILE_SIZE_MB,
-} from "@/lib/constants";
-import { Download, Loader2, RotateCcw } from "lucide-react";
-import { Badge } from "./ui/badge";
+  getBytesToSize,
+  getFileExtension,
+  getSharedOutputGroups,
+} from "@/lib/utils";
+import { MAX_FILE_SIZE } from "@/lib/constants";
+import { Download } from "lucide-react";
 
 let nextId = 0;
 
@@ -27,7 +27,7 @@ const toMediaFile = (file: File): MediaFile => ({
 
 const describeRejection = ({ file, errors }: FileRejection) =>
   errors.some((error) => error.code === "file-too-large")
-    ? `${file.name} is larger than the ${MAX_FILE_SIZE_MB}MB limit.`
+    ? `${file.name} is larger than the ${getBytesToSize(MAX_FILE_SIZE)} limit.`
     : `${file.name} isn't a supported audio, video or image file.`;
 
 const downloadFile = ({ url, output }: MediaFile) => {
@@ -61,28 +61,11 @@ const Alert = ({ children }: { children: React.ReactNode }) => (
 const Dropzone = () => {
   const [files, setFiles] = useState<MediaFile[]>([]);
   const [rejections, setRejections] = useState<string[]>([]);
-  const [engine, setEngine] = useState<"loading" | "ready" | "failed">("loading");
-  // Stays true until the running batch ends, even if its files have been removed
   const [isBusy, setIsBusy] = useState(false);
-  const ffmpegRef = useRef<FFmpeg | null>(null);
-  // Lets a running batch notice files that were removed after it started
+  // These let a running batch react to what the user does in the meantime
+  const activeJob = useRef<{ id: string; controller: AbortController } | null>(null);
+  const isCancelled = useRef(false);
   const removedIds = useRef(new Set<string>());
-
-  /** Load FFmpeg. Only needed once: it is reused for every batch */
-  const loadEngine = async () => {
-    setEngine("loading");
-    try {
-      ffmpegRef.current = await loadFfmpeg();
-      setEngine("ready");
-    } catch (error) {
-      console.error("Loading FFmpeg failed:", error);
-      setEngine("failed");
-    }
-  };
-
-  useEffect(() => {
-    loadEngine();
-  }, []);
 
   const updateFile = (id: string, changes: Partial<MediaFile>) =>
     setFiles((current) =>
@@ -90,14 +73,23 @@ const Dropzone = () => {
     );
 
   const handleDrop = (accepted: File[], rejected: FileRejection[]) => {
-    setFiles(accepted.map(toMediaFile));
+    const added = accepted.map(toMediaFile);
+    setFiles((current) => [...current, ...added]);
     setRejections(rejected.map(describeRejection));
+    // Most image conversions don't need FFmpeg; all audio and video ones do
+    if (accepted.some(({ type }) => !type.startsWith("image/"))) preloadFfmpeg();
   };
 
   const handleRemove = (file: MediaFile) => {
     removedIds.current.add(file.id);
+    if (activeJob.current?.id === file.id) activeJob.current.controller.abort();
     releaseFile(file);
     setFiles((current) => current.filter(({ id }) => id !== file.id));
+  };
+
+  const handleCancel = () => {
+    isCancelled.current = true;
+    activeJob.current?.controller.abort();
   };
 
   const handleReset = () => {
@@ -108,31 +100,43 @@ const Dropzone = () => {
 
   /** Convert files one at a time, smallest first so that results appear early */
   const convert = async (targets: MediaFile[]) => {
-    const ffmpeg = ffmpegRef.current;
-    if (!ffmpeg || isBusy) return;
-
+    if (isBusy) return;
+    isCancelled.current = false;
     setIsBusy(true);
-    targets.forEach(({ id }) =>
-      updateFile(id, { status: "converting", error: undefined })
-    );
+    targets.forEach(({ id }) => updateFile(id, { status: "queued", error: undefined }));
 
     const queue = [...targets].sort((a, b) => a.file.size - b.file.size);
     for (const target of queue) {
+      if (isCancelled.current) break;
       if (removedIds.current.has(target.id)) continue;
+
+      const controller = new AbortController();
+      const { signal } = controller;
+      activeJob.current = { id: target.id, controller };
+      updateFile(target.id, { status: "converting", progress: undefined });
       try {
-        const result = await convertFile(ffmpeg, target);
-        if (removedIds.current.has(target.id)) {
-          URL.revokeObjectURL(result.url);
-        } else {
-          updateFile(target.id, { status: "converted", ...result });
-        }
+        const result = await convertFile(target, {
+          signal,
+          onProgress: (progress) => updateFile(target.id, { progress }),
+        });
+        if (signal.aborted) URL.revokeObjectURL(result.url);
+        else updateFile(target.id, { status: "converted", ...result });
       } catch (error) {
+        if (signal.aborted) continue;
         updateFile(target.id, {
           status: "error",
           error: error instanceof Error ? error.message : String(error),
         });
       }
     }
+
+    activeJob.current = null;
+    // Anything cancelled goes back to the start, with its format still chosen
+    setFiles((current) =>
+      current.map((file) =>
+        file.status === "queued" || file.status === "converting" ? { ...file, status: "idle" } : file
+      )
+    );
     setIsBusy(false);
   };
 
@@ -144,115 +148,95 @@ const Dropzone = () => {
     </Alert>
   );
 
-  // Render file list and conversion controls
-  if (files.length > 0) {
-    const converted = files.filter(({ status }) => status === "converted");
-    const pending = files.filter(({ status }) => status === "idle" || status === "error");
-    const isConverting = files.some(({ status }) => status === "converting");
-
+  if (files.length === 0) {
     return (
-      <div className="flex flex-col items-center space-y-4 w-full pb-4">
+      <>
         {rejectionAlert}
-        {files.every(({ status }) => status === "error") && (
-          <Alert>
-            Failed to convert all files. Please try with smaller files or a different format.
-          </Alert>
-        )}
-        <h1 className="text-3xl font-bold text-center">Uploaded Files</h1>
-        {/* File cards list */}
-        <div className="flex flex-col items-center space-y-4 w-[80%]">
-          {files.map((file) => (
-            <FileCard
-              key={file.id}
-              file={file}
-              canRetry={engine === "ready" && !isBusy}
-              onFormatChange={(to) =>
-                updateFile(file.id, { to, status: "idle", error: undefined })
-              }
-              onDownload={() => downloadFile(file)}
-              onRetry={() => convert([file])}
-              onRemove={() => handleRemove(file)}
-            />
-          ))}
-        </div>
-
-        {engine === "failed" && (
-          <Alert>
-            <div className="flex flex-wrap items-center justify-center gap-4">
-              The converter couldn&apos;t load. Check your connection and try again.
-              <Button size="sm" onClick={loadEngine}>
-                <RotateCcw /> Try again
-              </Button>
-            </div>
-          </Alert>
-        )}
-        {engine === "loading" && (
-          <Badge>
-            <Loader2 className="animate-spin" />
-            Accessing Conversion Powers
-          </Badge>
-        )}
-
-        <div className="flex flex-wrap justify-center gap-4">
-          {engine === "ready" && (pending.length > 0 || isConverting) && (
-            <Button
-              disabled={isBusy || pending.some(({ to }) => !to)}
-              onClick={() => convert(pending)}
-            >
-              {/* Busy with nothing on screen converting: the file was removed, but FFmpeg is still on it */}
-              {isBusy && !isConverting ? "Finishing removed file..." : "Convert Files"}
-            </Button>
-          )}
-          {converted.length > 1 && !isConverting && (
-            <Button onClick={() => converted.forEach(downloadFile)}>
-              <Download /> Download All
-            </Button>
-          )}
-          {converted.length > 0 && !isConverting && (
-            <Button variant="secondary" onClick={handleReset}>
-              Convert More Files
-            </Button>
-          )}
-        </div>
-      </div>
+        <UploadArea compact={false} onDrop={handleDrop} />
+      </>
     );
   }
 
-  // Render dropzone when no files are uploaded
+  const converted = files.filter(({ status }) => status === "converted");
+  const pending = files.filter(({ status }) => status === "idle" || status === "error");
+  const isConverting = files.some(({ status }) => status === "queued" || status === "converting");
+  const sharedGroups = pending.length > 1 ? getSharedOutputGroups(pending) : [];
+  const sharedFormat = pending.every(({ to }) => to === pending[0].to) ? pending[0]?.to : "";
+
   return (
-    <>
+    <div className="flex flex-col items-center space-y-4 w-full pb-4">
       {rejectionAlert}
-      <ReactDropzone
-        onDrop={handleDrop}
-        accept={accepted_files}
-        maxSize={MAX_FILE_SIZE}
-      >
-        {({ getRootProps, getInputProps, isDragActive }) => (
-          <div
-            {...getRootProps()}
-            className="flex items-center justify-center border-2 border-dashed shadow-sm cursor-pointer bg-background h-72 lg:h-80 xl:h-96 w-4/5 md:w-3/5 rounded-3xl border-secondary"
-          >
-            <input {...getInputProps()} aria-label="Choose files to convert" />
-            <div className="space-y-4 text-foreground flex flex-col justify-center items-center">
-              {!isDragActive ? (
-                <>
-                  <p className="text-lg font-bold">Drag & Drop your files here</p>
-                  <p className="text-base">or</p>
-                  <Button variant="default" size="lg">
-                    Browse Files
-                  </Button>
-                  <p className="text-sm text-muted-foreground">
-                    Maximum file size: {MAX_FILE_SIZE_MB}MB
-                  </p>
-                </>
-              ) : (
-                <p className="text-lg font-bold">Yes, go on, drop them here.</p>
-              )}
-            </div>
+      {files.every(({ status }) => status === "error") && (
+        <Alert>
+          Failed to convert all files. Please try with smaller files or a different format.
+        </Alert>
+      )}
+      <h2 className="text-3xl font-bold text-center">Uploaded Files</h2>
+      <UploadArea compact onDrop={handleDrop} />
+      {/* File cards list */}
+      <div className="flex flex-col items-center space-y-4 w-[80%]">
+        {files.map((file) => (
+          <FileCard
+            key={file.id}
+            file={file}
+            canRetry={!isBusy}
+            onFormatChange={(to) =>
+              updateFile(file.id, { to, status: "idle", error: undefined })
+            }
+            onDownload={() => downloadFile(file)}
+            onRetry={() => convert([file])}
+            onRemove={() => handleRemove(file)}
+          />
+        ))}
+      </div>
+
+      <div className="flex flex-wrap justify-center gap-4">
+        {!isConverting && sharedGroups.length > 0 && (
+          <div className="flex items-center gap-2">
+            <span className="text-sm text-muted-foreground shrink-0">All files</span>
+            <FormatPicker
+              target="all files"
+              placeholder="Convert To"
+              value={sharedFormat}
+              groups={sharedGroups}
+              onChange={(to) =>
+                pending.forEach(({ id }) =>
+                  updateFile(id, { to, status: "idle", error: undefined })
+                )
+              }
+            />
           </div>
         )}
-      </ReactDropzone>
-    </>
+        {(pending.length > 0 || isConverting) && (
+          <Button
+            disabled={isBusy || pending.some(({ to }) => !to)}
+            onClick={() => convert(pending)}
+          >
+            Convert Files
+          </Button>
+        )}
+        {isConverting && (
+          <Button variant="outline" onClick={handleCancel}>
+            Cancel
+          </Button>
+        )}
+        {converted.length > 1 && !isConverting && (
+          <Button onClick={() => converted.forEach(downloadFile)}>
+            <Download /> Download All
+          </Button>
+        )}
+        {converted.length > 0 && !isConverting && (
+          <Button variant="secondary" onClick={handleReset}>
+            Convert More Files
+          </Button>
+        )}
+      </div>
+      <p role="status" className="sr-only">
+        {isConverting && "Converting. "}
+        {(isConverting || converted.length > 0) &&
+          `${converted.length} of ${files.length} files converted.`}
+      </p>
+    </div>
   );
 };
 

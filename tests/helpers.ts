@@ -1,4 +1,4 @@
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, expect, type Page, type Route } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -44,14 +44,27 @@ export async function download(page: Page, name: string) {
   return { filename: result.suggestedFilename(), bytes: readFileSync(await result.path()) };
 }
 
+export const ENGINE_URL = "https://unpkg.com/**";
+
 /** Serves the FFmpeg engine from node_modules instead of the CDN. */
-async function serveEngine(page: Page) {
-  await page.route("https://unpkg.com/@ffmpeg/core@*/dist/umd/*", (route) =>
-    route.fulfill({
-      path: path.join(CORE_DIR, path.basename(new URL(route.request().url()).pathname)),
-      headers: { "access-control-allow-origin": "*" },
-    })
-  );
+export const serveEngine = (route: Route) =>
+  route.fulfill({
+    path: path.join(CORE_DIR, path.basename(new URL(route.request().url()).pathname)),
+    headers: { "access-control-allow-origin": "*" },
+  });
+
+/** The headers Netlify sends in production, read from netlify.toml. */
+export const productionHeaders: Record<string, string> = Object.fromEntries(
+  [...readFileSync("netlify.toml", "utf8").matchAll(/^\s*([A-Z][\w-]+) = "(.*)"$/gm)].map(([, name, value]) => [name, value])
+);
+
+/** Opens the app and waits until it responds to input. */
+export async function openApp(page: Page) {
+  await page.goto("/");
+  await page.waitForFunction(() => {
+    const input = document.querySelector('input[type="file"]');
+    return input && Object.keys(input).some((key) => key.startsWith("__reactProps"));
+  });
 }
 
 export interface ProbeResult {
@@ -87,10 +100,17 @@ const PROBE_WORKER = `
 `;
 
 export const test = base.extend<{ page: Page }, { probe: Probe }>({
-  page: async ({ page }, provide) => {
-    await serveEngine(page);
-    await page.goto("/");
+  page: async ({ page, baseURL }, provide) => {
+    // Run every test under the production security headers.
+    await page.route(`${baseURL}/**`, async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, headers: { ...response.headers(), ...productionHeaders } });
+    });
+    await page.route(ENGINE_URL, serveEngine);
+    await openApp(page);
     await provide(page);
+    // A test can finish while files are still loading; don't let that fail it.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
   },
   probe: [
     async ({ browser }, provide) => {
