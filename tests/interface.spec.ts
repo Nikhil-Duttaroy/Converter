@@ -93,6 +93,19 @@ test.describe("preview", () => {
     await expect.poll(ready).toBe(320);
   });
 
+  // Safari only plays these when the file has the right type.
+  for (const to of ["m4v", "mov", "3g2", "m4a", "aac"]) {
+    test(`plays a converted ${to} file`, async ({ page }) => {
+      await upload(page, fixture("video.mp4"));
+      await chooseFormat(page, "video.mp4", to);
+      await convertButton(page).click();
+      await expect(downloadButton(page, "video.mp4")).toBeVisible();
+      await page.getByRole("button", { name: /^Preview/ }).click();
+      const player = page.getByRole("dialog").locator("video, audio");
+      await expect.poll(() => player.evaluate((media: HTMLMediaElement) => media.readyState)).toBeGreaterThan(0);
+    });
+  }
+
   test("says when the browser can't show a format", async ({ page }) => {
     await upload(page, fixture("video.mp4"));
     await chooseFormat(page, "video.mp4", "avi");

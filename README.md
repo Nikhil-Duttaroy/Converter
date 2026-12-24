@@ -65,10 +65,14 @@ On Netlify, the security headers come from `netlify.toml`. On another host, conf
 ### Tests
 
 ```bash
-pnpm test
+pnpm exec playwright install firefox webkit   # once, and again after updating Playwright
+pnpm test                                     # Chrome, Firefox and WebKit (Safari's engine)
+pnpm test --project=chrome                    # one browser: chrome, firefox or webkit
 ```
 
-The tests build the app, then convert real files to every offered format in Google Chrome, which must be installed.
+The tests build the app, then convert real files to every offered format. Google Chrome must be installed.
+
+WebKit is close to Safari but not identical, so check bigger changes in Safari itself as well.
 
 ## Usage
 

@@ -13,15 +13,24 @@ import { Loader2 } from "lucide-react";
 
 interface MediaViewProps {
   kind: "image" | "video" | "audio";
-  url: string;
+  content: Blob;
   name: string;
 }
 
-/** Shows one image, video or audio file. Give it a key, so its state resets with the URL. */
-const MediaView = ({ kind, url, name }: MediaViewProps) => {
+/** Shows one image, video or audio file. Give it a key, so its state resets with the content. */
+const MediaView = ({ kind, content, name }: MediaViewProps) => {
+  const [url, setUrl] = useState("");
   const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
   const handleReady = () => setStatus("ready");
   const handleError = () => setStatus("failed");
+
+  useEffect(() => {
+    const objectUrl = URL.createObjectURL(content);
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [content]);
+
+  if (!url) return null;
 
   if (status === "failed") {
     return (
@@ -73,19 +82,12 @@ const MediaView = ({ kind, url, name }: MediaViewProps) => {
 };
 
 /** The dialog's content. Mounted only while the dialog is open. */
-const Preview = ({ file: { file, to, url, output } }: { file: MediaFile }) => {
-  const [originalUrl, setOriginalUrl] = useState("");
-  const [showConverted, setShowConverted] = useState(Boolean(url));
-
-  useEffect(() => {
-    const objectUrl = URL.createObjectURL(file);
-    setOriginalUrl(objectUrl);
-    return () => URL.revokeObjectURL(objectUrl);
-  }, [file]);
+const Preview = ({ file: { file, to, blob, output } }: { file: MediaFile }) => {
+  const [showConverted, setShowConverted] = useState(Boolean(blob));
 
   return (
     <div className="space-y-4">
-      {url && (
+      {blob && (
         <div className="flex gap-2">
           <Button
             size="sm"
@@ -105,12 +107,10 @@ const Preview = ({ file: { file, to, url, output } }: { file: MediaFile }) => {
           </Button>
         </div>
       )}
-      {showConverted && url ? (
-        <MediaView key={url} kind={getFormatKind(to)} url={url} name={output ?? file.name} />
+      {showConverted && blob ? (
+        <MediaView key="converted" kind={getFormatKind(to)} content={blob} name={output ?? file.name} />
       ) : (
-        originalUrl && (
-          <MediaView key={originalUrl} kind={getMediaKind(file.type)} url={originalUrl} name={file.name} />
-        )
+        <MediaView key="original" kind={getMediaKind(file.type)} content={file} name={file.name} />
       )}
     </div>
   );

@@ -7,7 +7,8 @@ export interface MediaFile {
   to: string; // Chosen output format, "" until the user picks one
   status: FileStatus;
   progress?: ConversionProgress; // Only while converting
-  url?: string; // Object URL of the converted file
+  blob?: Blob; // The converted file
+  url?: string; // Object URL for downloading the converted file
   output?: string; // File name of the converted file
   error?: string; // Why the last conversion failed, shown to the user
 }

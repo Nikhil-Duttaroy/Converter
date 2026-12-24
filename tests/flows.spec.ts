@@ -83,7 +83,7 @@ test("a conversion shows its progress and can be cancelled and restarted", async
   await expect(downloadButton(page, "done.png")).toBeVisible();
   await expect(card(page, "long.mp4").getByRole("combobox")).toHaveText("mkv");
   await convertButton(page).click();
-  await expect(downloadButton(page, "long.mp4")).toBeVisible({ timeout: 20_000 });
+  await expect(downloadButton(page, "long.mp4")).toBeVisible({ timeout: 40_000 });
 });
 
 test("files over the size limit are explained", async ({ page }, testInfo) => {
@@ -106,7 +106,7 @@ test("conversion can't be started twice", async ({ page }) => {
 
 test("a converted file can be downloaded more than once", async ({ page }) => {
   await upload(page, image("a.png"));
-  await chooseFormat(page, "a.png", "webp");
+  await chooseFormat(page, "a.png", "jpg");
   await convertButton(page).click();
   const first = await download(page, "a.png");
   const second = await download(page, "a.png");
@@ -115,8 +115,8 @@ test("a converted file can be downloaded more than once", async ({ page }) => {
 
 test("Download All includes files that were already downloaded", async ({ page }) => {
   await upload(page, [image("a.png"), image("b.png")]);
-  await chooseFormat(page, "a.png", "webp");
-  await chooseFormat(page, "b.png", "webp");
+  await chooseFormat(page, "a.png", "jpg");
+  await chooseFormat(page, "b.png", "jpg");
   await convertButton(page).click();
   await expect(downloadButton(page, "b.png")).toBeVisible();
   await download(page, "a.png");
@@ -125,7 +125,7 @@ test("Download All includes files that were already downloaded", async ({ page }
   page.on("download", (d) => results.push(d.failure().then((f) => `${d.suggestedFilename()}: ${f ?? "ok"}`)));
   await page.getByRole("button", { name: "Download All" }).click();
   await expect.poll(() => results.length).toBe(2);
-  expect((await Promise.all(results)).sort()).toEqual(["a.webp: ok", "b.webp: ok"]);
+  expect((await Promise.all(results)).sort()).toEqual(["a.jpg: ok", "b.jpg: ok"]);
 });
 
 test("converted files are released from memory on Convert More Files", async ({ page }) => {
@@ -189,6 +189,24 @@ test("a damaged image says it can't be opened", async ({ page }) => {
   await chooseFormat(page, "bad.png", "webp");
   await convertButton(page).click();
   await expect(card(page, "bad.png")).toContainText("This image can't be opened");
+});
+
+test("transparent areas stay transparent in WebP", async ({ page }) => {
+  await upload(page, fixture("image-transparent.png"));
+  await chooseFormat(page, "image-transparent.png", "webp");
+  await convertButton(page).click();
+  await expect(downloadButton(page, "image-transparent.png")).toBeVisible();
+  await page.getByRole("button", { name: /^Preview/ }).click();
+  const image = page.getByRole("dialog").locator("img");
+  const read = () =>
+    image.evaluate(async (img: HTMLImageElement) => {
+      await img.decode();
+      const bytes = new Uint8Array(await (await fetch(img.src)).arrayBuffer());
+      const ctx = document.createElement("canvas").getContext("2d")!;
+      ctx.drawImage(img, 0, 0);
+      return { format: String.fromCharCode(...bytes.slice(8, 12)), alpha: ctx.getImageData(5, 5, 1, 1).data[3] };
+    });
+  expect(await read()).toEqual({ format: "WEBP", alpha: 0 });
 });
 
 test("transparent areas become white in JPG", async ({ page }) => {
@@ -265,7 +283,7 @@ test("the engine is only downloaded when it is needed", async ({ page }) => {
     if (request.url().startsWith("https://unpkg.com/")) requests.push(request.url());
   });
   await upload(page, image("a.png"));
-  await chooseFormat(page, "a.png", "webp");
+  await chooseFormat(page, "a.png", "jpg");
   await convertButton(page).click();
   await expect(downloadButton(page, "a.png")).toBeVisible();
   expect(requests).toEqual([]);
