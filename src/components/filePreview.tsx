@@ -6,11 +6,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
-import { ExtendedFile } from "@/lib/types";
 import { Loader2 } from "lucide-react";
 
 interface FilePreviewDialogProps {
-  file: ExtendedFile;
+  file: File;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
 }
@@ -26,9 +25,9 @@ export const FilePreviewDialog = memo(function FilePreviewDialog({
 
   useEffect(() => {
     let url = "";
-    if (isOpen && file.fileData instanceof Blob) {
+    if (isOpen) {
       try {
-        url = URL.createObjectURL(file.fileData);
+        url = URL.createObjectURL(file);
         setObjectURL(url);
       } catch (err) {
         setError("Failed to load preview");
@@ -41,7 +40,7 @@ export const FilePreviewDialog = memo(function FilePreviewDialog({
         setObjectURL("");
       }
     };
-  }, [file.fileData, isOpen]);
+  }, [file, isOpen]);
 
   const handleMediaLoaded = () => {
     setIsLoading(false);

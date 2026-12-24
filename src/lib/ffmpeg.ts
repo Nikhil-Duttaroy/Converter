@@ -6,20 +6,74 @@
 "use client";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { toBlobURL, fetchFile } from "@ffmpeg/util";
-import { ExtendedFile } from "./types";
-import {
-  MAX_FILE_SIZE,
-  CHUNK_SIZE,
-  MEMORY_SPLIT,
-  MIN_MEMORY,
-  DEFAULT_MEMORY,
-  WEB_FRIENDLY_IMAGE_FORMATS,
-  VECTOR_FORMATS,
-  VIDEO_CODEC_PRESETS,
-  AUDIO_CODEC_PRESETS
-} from "./constants";
+import { MediaFile } from "./types";
+import { getFileExtension } from "./utils";
 
-// Constants
+// FFmpeg output options for each target format.
+
+const AUDIO_ARGS: Record<string, string[]> = {
+  mp3: ["-c:a", "libmp3lame", "-b:a", "192k"],
+  wav: ["-c:a", "pcm_s16le"],
+  ogg: ["-c:a", "libvorbis", "-q:a", "4"],
+  aac: ["-c:a", "aac", "-b:a", "128k"],
+  wma: ["-c:a", "wmav2", "-b:a", "192k"],
+  flac: ["-c:a", "flac", "-compression_level", "8"],
+  m4a: ["-c:a", "aac", "-b:a", "192k", "-profile:a", "aac_low"],
+};
+
+const H264_ARGS = ["-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p"];
+
+// Phones that need 3GP expect small, simple video: at most 352x288 at 20 fps.
+const MOBILE_ARGS = [
+  "-c:v", "libx264", "-preset", "medium", "-crf", "28",
+  "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p",
+  "-vf", "scale=352:288:force_original_aspect_ratio=decrease:force_divisible_by=2",
+  "-r", "20", "-maxrate", "400k", "-bufsize", "800k",
+  "-c:a", "aac", "-b:a", "128k",
+];
+
+const VIDEO_ARGS: Record<string, string[]> = {
+  mp4: ["-c:v", "libx264", "-preset", "faster", "-crf", "28", "-c:a", "aac", "-b:a", "128k"],
+  m4v: ["-c:v", "libx264", "-preset", "medium", "-crf", "23", "-profile:v", "high", "-level", "4.1"],
+  // FFmpeg doesn't know the .mp4v extension, so the container is set explicitly.
+  mp4v: [
+    "-c:v", "libx264", "-preset", "fast", "-crf", "28",
+    "-profile:v", "baseline", "-level", "3.0", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4",
+  ],
+  mov: [...H264_ARGS, "-profile:v", "high", "-level", "4.1"],
+  webm: [
+    "-c:v", "libvpx", "-cpu-used", "4", "-deadline", "realtime", "-b:v", "1M", "-pix_fmt", "yuv420p",
+    "-c:a", "libvorbis", "-q:a", "4",
+  ],
+  mkv: H264_ARGS,
+  avi: H264_ARGS,
+  wmv: ["-c:v", "wmv2", "-b:v", "2M", "-maxrate", "2M", "-bufsize", "4M"],
+  flv: H264_ARGS,
+  ogv: ["-c:v", "libtheora", "-q:v", "7"],
+  "3gp": MOBILE_ARGS,
+  "3g2": MOBILE_ARGS,
+  h264: H264_ARGS,
+  "264": H264_ARGS,
+};
+
+const IMAGE_ARGS: Record<string, string[]> = {
+  gif: ["-filter_complex", "[0:v]split[a][b];[a]palettegen[p];[b][p]paletteuse"],
+  bmp: ["-pix_fmt", "bgr24"],
+  // Icons can't be larger than 256x256.
+  ico: ["-vf", "scale='min(256,iw)':'min(256,ih)':force_original_aspect_ratio=decrease"],
+  tif: ["-compression_algo", "lzw"],
+  tiff: ["-compression_algo", "lzw"],
+  tga: [],
+};
+
+// Formats the browser can encode itself, without FFmpeg.
+const CANVAS_FORMATS: Record<string, { mimeType: string; quality?: number }> = {
+  jpg: { mimeType: "image/jpeg", quality: 0.92 },
+  jpeg: { mimeType: "image/jpeg", quality: 0.92 },
+  png: { mimeType: "image/png" },
+  webp: { mimeType: "image/webp", quality: 0.8 },
+};
 
 /**
  * Loads and initializes FFmpeg with core and WASM files
@@ -36,552 +90,106 @@ export async function loadFfmpeg(): Promise<FFmpeg> {
 }
 
 /**
- * Extracts file extension from filename
- * @param {string} file_name - Name of the file
- * @returns {string} File extension without dot
+ * Runs one conversion in FFmpeg. Rejects with a message that can be shown to the user;
+ * the technical cause is logged to the console.
  */
-function getFileExtension(file_name: string): string {
-  const regex = /(?:\.([^.]+))?$/;
-  const match = regex.exec(file_name);
-  return match && match[1] ? match[1] : "";
-}
+async function runFfmpeg(
+  ffmpeg: FFmpeg,
+  source: Blob,
+  from: string,
+  to: string,
+  args: string[]
+): Promise<Blob> {
+  // Fixed names, because FFmpeg gives special meaning to names like "-a.mp4" or "%d.png".
+  const input = from ? `input.${from}` : "input";
+  const output = `output.${to}`;
 
-/**
- * Removes file extension from filename
- * @param {string} file_name - Name of the file
- * @returns {string} Filename without extension
- */
-function removeFileExtension(file_name: string): string {
-  const lastDotIndex = file_name.lastIndexOf(".");
-  return lastDotIndex !== -1 ? file_name.slice(0, lastDotIndex) : file_name;
-}
+  try {
+    await ffmpeg.writeFile(input, await fetchFile(source));
+    const exitCode = await ffmpeg.exec(["-nostdin", "-i", input, ...args, "-y", output]);
+    if (exitCode !== 0) throw new Error(`FFmpeg exited with code ${exitCode}`);
 
-/**
- * Optimizes memory usage by triggering garbage collection if available
- */
-function optimizeMemoryUsage(): void {
-  if (typeof window !== 'undefined' && window.gc) {
-    try {
-      window.gc();
-    } catch {}
+    const data = (await ffmpeg.readFile(output)) as Uint8Array;
+    if (data.length === 0) throw new Error("FFmpeg produced an empty file");
+    return new Blob([data]);
+  } catch (cause) {
+    console.error(`Converting ${from} to ${to} failed:`, cause);
+    throw new Error(
+      `Couldn't convert this file to ${to.toUpperCase()}. It may be damaged, or try another format.`
+    );
+  } finally {
+    // Either file may be missing if the conversion failed early.
+    await Promise.allSettled([ffmpeg.deleteFile(input), ffmpeg.deleteFile(output)]);
   }
 }
 
-/**
- * Cleans up temporary files in FFmpeg instance
- * @param {FFmpeg} ffmpeg - FFmpeg instance
- * @param {string} input - Input filename
- * @param {string} output - Output filename
- */
-async function cleanupResources(ffmpeg: FFmpeg, input: string, output: string): Promise<void> {
+/** Decodes an image in the browser and draws it on a canvas. */
+async function drawImage(file: File): Promise<HTMLCanvasElement> {
+  const url = URL.createObjectURL(file);
   try {
-    await Promise.all([
-      ffmpeg.deleteFile(input),
-      ffmpeg.deleteFile(output)
-    ]);
-  } catch {} // Ignore cleanup errors
-}
-
-/**
- * Calculates safe memory settings based on file size
- * @param {number} fileSize - Size of the file in bytes
- * @returns {{ threads: number; bufsize: string }} Memory settings
- */
-function calculateMemorySettings(fileSize: number): { threads: number; bufsize: string } {
-  let availableMemory = MIN_MEMORY;
-  try {
-    // @ts-expect-error - performance.memory is Chrome-specific
-    const jsMemory = window.performance?.memory?.jsHeapSizeLimit;
-    if (jsMemory && typeof jsMemory === 'number') {
-      availableMemory = Math.max(MIN_MEMORY, jsMemory);
-    } else {
-      availableMemory = DEFAULT_MEMORY;
-    }
-  } catch {
-    availableMemory = DEFAULT_MEMORY;
-  }
-
-  const safeMemory = Math.floor(availableMemory * MEMORY_SPLIT);
-  const bufsize = Math.min(Math.max(fileSize * 2, 1024 * 1024), safeMemory);
-  const threads = fileSize > 50 * 1024 * 1024 || availableMemory < 1024 * 1024 * 1024 ? 1 : 0;
-  
-  return { 
-    threads, 
-    bufsize: `${Math.floor(bufsize / 1024)}K` 
-  };
-}
-
-/**
- * Converts image using canvas API for web-friendly formats
- * @param {File} file - Input image file
- * @param {string} format - Target format
- * @returns {Promise<Blob>} Converted image blob
- */
-async function convertImage(file: File, format: string): Promise<Blob> {
-  return new Promise((resolve, reject) => {
     const img = new Image();
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error("Your browser can't open this image."));
+      img.src = url;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = img.width;
+    canvas.height = img.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Your browser couldn't process this image.");
+    ctx.drawImage(img, 0, 0);
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
 
-    img.onload = () => {
-      canvas.width = img.width;
-      canvas.height = img.height;
-      if (ctx) {
-        ctx.drawImage(img, 0, 0);
-        
-        if (format === 'svg') {
-          // Create SVG string
-          const svgString = `
-            <svg xmlns="http://www.w3.org/2000/svg" width="${img.width}" height="${img.height}">
-              <image href="${canvas.toDataURL('image/png')}" width="${img.width}" height="${img.height}"/>
-            </svg>
-          `;
-          const blob = new Blob([svgString], { type: 'image/svg+xml' });
-          resolve(blob);
-          return;
-        }
-
-        const mimeType = format === 'jpg' || format === 'jpeg' ? 'image/jpeg' :
-                        format === 'webp' ? 'image/webp' :
-                        format === 'png' ? 'image/png' : 'image/jpeg';
-        
-        const quality = format === 'webp' ? 0.8 : 0.92;
-        
-        canvas.toBlob(
-          (blob) => {
-            if (blob) {
-              resolve(blob);
-            } else {
-              reject(new Error('Failed to convert image'));
-            }
-          },
-          mimeType,
-          quality
-        );
-      } else {
-        reject(new Error('Failed to get canvas context'));
-      }
-    };
-
-    img.onerror = () => {
-      reject(new Error('Failed to load image'));
-    };
-
-    img.src = URL.createObjectURL(file);
+function encodeCanvas(canvas: HTMLCanvasElement, format: string): Promise<Blob> {
+  const { mimeType, quality } = CANVAS_FORMATS[format];
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) =>
+        blob ? resolve(blob) : reject(new Error("This image is too large for your browser to convert.")),
+      mimeType,
+      quality
+    );
   });
 }
 
-/**
- * Builds FFmpeg command for video codec
- * @param {string} format - Target format
- * @param {typeof VIDEO_CODEC_PRESETS.h264 | typeof VIDEO_CODEC_PRESETS.vp8} preset - Codec preset
- * @returns {string[]} FFmpeg command array
- */
-function buildVideoCodecCommand(format: string, preset: typeof VIDEO_CODEC_PRESETS.h264 | typeof VIDEO_CODEC_PRESETS.vp8): string[] {   
-  const cmd = ['-c:v', preset.codec];
-  
-  if ('crf' in preset) {
-    cmd.push('-crf', preset.crf, '-preset', preset.preset);
-  } else {
-    cmd.push('-cpu-used', preset.cpuUsed, '-deadline', preset.deadline, '-b:v', preset.bitrate);
+async function convertImage(ffmpeg: FFmpeg, file: File, to: string): Promise<Blob> {
+  const canvas = await drawImage(file);
+
+  if (to in CANVAS_FORMATS) return encodeCanvas(canvas, to);
+
+  if (to === "svg") {
+    const { width, height } = canvas;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><image href="${canvas.toDataURL("image/png")}" width="${width}" height="${height}"/></svg>`;
+    return new Blob([svg], { type: "image/svg+xml" });
   }
 
-  if (format === '3gp') {
-    cmd.push(
-      '-r', '20',
-      '-s', '352x288',
-      '-profile:v', 'baseline',
-      '-level', '3.0',
-      '-pix_fmt', 'yuv420p',
-      '-maxrate', '400k'
-    );
-  }
-
-  return [...cmd, ...buildAudioCodecCommand(format)];
+  // The browser can't write the other formats, so FFmpeg encodes them from a PNG.
+  return runFfmpeg(ffmpeg, await encodeCanvas(canvas, "png"), "png", to, IMAGE_ARGS[to]);
 }
 
 /**
- * Builds FFmpeg command for audio codec
- * @param {string} format - Target format
- * @returns {string[]} FFmpeg command array
- */
-function buildAudioCodecCommand(format: string): string[] {
-  const preset = AUDIO_CODEC_PRESETS[format as keyof typeof AUDIO_CODEC_PRESETS] || AUDIO_CODEC_PRESETS.aac;
-  const cmd = ['-c:a', preset.codec];
-
-  if ('bitrate' in preset) {
-    cmd.push('-b:a', preset.bitrate);
-  } else if ('quality' in preset) {
-    cmd.push('-q:a', preset.quality);
-  }
-
-  return cmd;
-}
-
-/**
- * Builds complete FFmpeg command based on format and type
- * @param {string} format - Target format
- * @param {string} type - File type
- * @param {string} input - Input filename
- * @param {string} output - Output filename
- * @param {{ threads: number; bufsize: string }} memSettings - Memory settings
- * @returns {string[]} Complete FFmpeg command array
- */
-function buildFFmpegCommand(
-  format: string,
-  type: string,
-  input: string,
-  output: string,
-  memSettings: { threads: number; bufsize: string }
-): string[] {
-  const baseCmd = [
-    '-nostdin',
-    '-threads', memSettings.threads.toString(),
-    '-i', input
-  ];
-
-  let codecCmd: string[] = [];
-
-  if (type.startsWith('video/')) {
-    // Handle specific video formats
-    switch (format.toLowerCase()) {
-      case 'mp4v':
-        codecCmd = [
-          '-c:v', 'libx264',
-          '-preset', 'fast',
-          '-crf', '28',
-          '-profile:v', 'baseline',
-          '-level', '3.0',
-          '-pix_fmt', 'yuv420p',
-          '-movflags', '+faststart',
-          '-max_muxing_queue_size', '1024'
-        ];
-        break;
-      case 'm4v':
-        codecCmd = [
-          '-c:v', 'libx264',
-          '-preset', 'medium',
-          '-crf', '23',
-          '-profile:v', 'high',
-          '-level', '4.1'
-        ];
-        break;
-      case '3gp':
-      case '3g2':
-        codecCmd = [
-          '-c:v', 'libx264',
-          '-preset', 'medium',
-          '-crf', '28',
-          '-profile:v', 'baseline',
-          '-level', '3.0',
-          '-r', '20',
-          '-s', '352x288',
-          '-pix_fmt', 'yuv420p',
-          '-maxrate', '400k'
-        ];
-        break;
-      case 'avi':
-        codecCmd = [
-          '-c:v', 'libx264',
-          '-preset', 'medium',
-          '-crf', '23',
-          '-pix_fmt', 'yuv420p'
-        ];
-        break;
-      case 'mov':
-        codecCmd = [
-          '-c:v', 'libx264',
-          '-preset', 'medium',
-          '-crf', '23',
-          '-profile:v', 'high',
-          '-level', '4.1',
-          '-pix_fmt', 'yuv420p'
-        ];
-        break;
-      case 'wmv':
-        codecCmd = [
-          '-c:v', 'wmv2',
-          '-b:v', '2M',
-          '-maxrate', '2M',
-          '-bufsize', '4M'
-        ];
-        break;
-      case 'mkv':
-        codecCmd = [
-          '-c:v', 'libx264',
-          '-preset', 'medium',
-          '-crf', '23',
-          '-pix_fmt', 'yuv420p'
-        ];
-        break;
-      case 'flv':
-        codecCmd = [
-          '-c:v', 'libx264',
-          '-preset', 'medium',
-          '-crf', '23',
-          '-pix_fmt', 'yuv420p'
-        ];
-        break;
-      case 'ogv':
-        codecCmd = [
-          '-c:v', 'libtheora',
-          '-q:v', '7'
-        ];
-        break;
-      case 'h264':
-      case '264':
-        codecCmd = [
-          '-c:v', 'libx264',
-          '-preset', 'medium',
-          '-crf', '23',
-          '-pix_fmt', 'yuv420p'
-        ];
-        break;
-      case 'hevc':
-      case '265':
-        codecCmd = [
-          '-c:v', 'libx265',
-          '-preset', 'medium',
-          '-crf', '28',
-          '-pix_fmt', 'yuv420p'
-        ];
-        break;
-      default:
-        // Default to h264 for other formats
-        const preset = format === 'webm' ? VIDEO_CODEC_PRESETS.vp8 : VIDEO_CODEC_PRESETS.h264;
-        codecCmd = buildVideoCodecCommand(format, preset);
-    }
-  } else if (type.startsWith('audio/')) {
-    // Handle specific audio formats
-    switch (format.toLowerCase()) {
-      case 'wma':
-        codecCmd = [
-          '-c:a', 'wmav2',
-          '-b:a', '192k'
-        ];
-        break;
-      case 'flac':
-        codecCmd = [
-          '-c:a', 'flac',
-          '-compression_level', '8'
-        ];
-        break;
-      case 'm4a':
-        codecCmd = [
-          '-c:a', 'aac',
-          '-b:a', '192k',
-          '-profile:a', 'aac_low'
-        ];
-        break;
-      default:
-        codecCmd = buildAudioCodecCommand(format);
-    }
-  }
-
-  return [...baseCmd, ...codecCmd, '-y', output];
-}
-
-/**
- * Handles image conversion using FFmpeg
- * @param {FFmpeg} ffmpeg - FFmpeg instance
- * @param {File} fileData - Input file
- * @param {string} input - Input filename
- * @param {string} output - Output filename
- * @param {string} format - Target format
- * @param {{ threads: number; bufsize: string }} memSettings - Memory settings
- * @returns {Promise<{ url: string; output: string }>} Conversion result
- */
-async function handleImageConversion(
-  ffmpeg: FFmpeg,
-  fileData: File,
-  input: string,
-  output: string,
-  format: string,
-  memSettings: { threads: number; bufsize: string }
-): Promise<{ url: string; output: string }> {
-  await ffmpeg.writeFile(input, await fetchFile(fileData));
-  const ffmpeg_cmd = [
-    '-nostdin',
-    '-threads', memSettings.threads.toString(),
-    '-i', input,
-    '-compression_level', '7',
-  ];
-
-  if (memSettings.bufsize) {
-    ffmpeg_cmd.push('-bufsize', memSettings.bufsize);
-  }
-
-  switch (format.toLowerCase()) {
-    case 'tiff':
-    case 'tif':
-      ffmpeg_cmd.push('-compression_algo', 'lzw');
-      break;
-    case 'bmp':
-      ffmpeg_cmd.push('-pix_fmt', 'rgb24');
-      break;
-    case 'gif':
-      ffmpeg_cmd.push(
-        '-filter_complex', '[0:v] split [a][b];[a] palettegen [p];[b][p] paletteuse',
-        '-max_muxing_queue_size', '1024'
-      );
-      break;
-    case 'raw':
-      // Get image dimensions for raw format
-      let width = 1920;
-      let height = 1080;
-      try {
-        const probeCmd = ['-i', input];
-        await ffmpeg.exec(probeCmd);
-        const probeOutput = await ffmpeg.readFile('ffmpeg-output.txt') as Uint8Array;
-        const probeText = new TextDecoder().decode(probeOutput);
-        const dimensionsMatch = probeText.match(/Stream.*Video.* (\d+)x(\d+)/);
-        if (dimensionsMatch) {
-          width = parseInt(dimensionsMatch[1]);
-          height = parseInt(dimensionsMatch[2]);
-        }
-      } catch (error) {
-        console.warn('Could not get image dimensions, using default size',error);
-      }
-      
-      // For raw format, we need to specify the pixel format and image dimensions
-      ffmpeg_cmd.push(
-        '-f', 'rawvideo',
-        '-pix_fmt', 'rgb24',
-        '-s', `${width}x${height}`
-      );
-      break;
-  }
-
-  ffmpeg_cmd.push(output);
-  await ffmpeg.exec(ffmpeg_cmd);
-  const data = await ffmpeg.readFile(output) as Uint8Array;
-  const blob = new Blob([data], { type: `image/${format}` });
-  const url = URL.createObjectURL(blob);
-  return { url, output };
-}
-
-/**
- * Converts a single file using FFmpeg
- * @param {FFmpeg} ffmpeg - FFmpeg instance
- * @param {ExtendedFile} file - File to convert
- * @returns {Promise<{ url: string; output: string }>} Conversion result
+ * Converts a single file. Conversions share one FFmpeg instance, so run them one at a time.
+ * The caller owns the returned object URL and must revoke it.
  */
 export async function convertFile(
   ffmpeg: FFmpeg,
-  file: ExtendedFile
+  { file, to }: MediaFile
 ): Promise<{ url: string; output: string }> {
-  const { fileData, to, name, type } = file;
-  if (!to) throw new Error("Output format 'to' is undefined");
-  if (!fileData) throw new Error("File data is undefined");
-
-  // Check file size first
-  if (fileData.size > MAX_FILE_SIZE) {
-    throw new Error(`File size exceeds maximum limit of ${MAX_FILE_SIZE / (1024 * 1024)}MB`);
+  let blob: Blob;
+  if (file.type.startsWith("image/")) {
+    blob = await convertImage(ffmpeg, file, to);
+  } else {
+    // -vn drops the video track, and cover art in audio files.
+    const args = to in AUDIO_ARGS ? ["-vn", ...AUDIO_ARGS[to]] : VIDEO_ARGS[to];
+    blob = await runFfmpeg(ffmpeg, file, getFileExtension(file.name), to, args);
   }
-
-  const input = getFileExtension(name);
-  const output = removeFileExtension(name) + "." + to;
-  const memSettings = calculateMemorySettings(fileData.size);
-
-  try {
-    if (type.startsWith('image/')) {
-      if (VECTOR_FORMATS.has(to.toLowerCase()) || WEB_FRIENDLY_IMAGE_FORMATS.has(to.toLowerCase())) {
-        const blob = await convertImage(fileData, to);
-        const url = URL.createObjectURL(blob);
-        return { url, output };
-      }
-
-      return await handleImageConversion(ffmpeg, fileData, input, output, to, memSettings);
-    }
-
-    await cleanupResources(ffmpeg, input, output);
-    await ffmpeg.writeFile(input, await fetchFile(fileData));
-
-    const ffmpegCmd = buildFFmpegCommand(to.toLowerCase(), type, input, output, memSettings);
-    const exitCode = await ffmpeg.exec(ffmpegCmd);
-    if (exitCode !== 0) {
-      throw new Error(`FFmpeg could not convert this file to ${to} (exit code ${exitCode})`);
-    }
-
-    const data = await ffmpeg.readFile(output) as Uint8Array;
-    if (data.length === 0) {
-      throw new Error(`Converting to ${to} produced an empty file`);
-    }
-    const blob = new Blob([data], { type: type.split("/")[0] });
-    const url = URL.createObjectURL(blob);
-
-    await cleanupResources(ffmpeg, input, output);
-    optimizeMemoryUsage();
-    
-    return { url, output };
-  } catch (error) {
-    await cleanupResources(ffmpeg, input, output);
-    throw error;
-  }
-}
-
-/**
- * Converts multiple files using FFmpeg
- * @param {FFmpeg} ffmpeg - FFmpeg instance
- * @param {ExtendedFile[]} files - Array of files to convert
- * @param {Function} onProgress - Callback function to handle progress updates
- * @returns {Promise<Array<{ file: ExtendedFile; result: { url: string; output: string; error?: string } }>>} Conversion results
- */
-export async function convertFiles(
-  ffmpeg: FFmpeg,
-  files: ExtendedFile[],
-  onProgress?: (file: ExtendedFile, result: { url: string; output: string; error?: string }) => void
-): Promise<Array<{ file: ExtendedFile; result: { url: string; output: string; error?: string } }>> {
-  const results: Array<{ file: ExtendedFile; result: { url: string; output: string; error?: string } }> = [];
-  
-  const sortedFiles = [...files].sort((a, b) => 
-    ((a.fileData?.size || 0) - (b.fileData?.size || 0))
-  );
-  
-  for (let i = 0; i < sortedFiles.length; i += CHUNK_SIZE) {
-    try {
-      await ffmpeg.exec(['-nostdin']); // Clear memory
-      optimizeMemoryUsage(); 
-      
-      const chunk = sortedFiles.slice(i, i + CHUNK_SIZE);
-      
-      // Process files one by one in the chunk
-      for (const file of chunk) {
-        try {
-          const result = await convertFile(ffmpeg, file);
-          const fileResult = { file, result };
-          results.push(fileResult);
-          
-          // Emit progress update if callback is provided
-          if (onProgress) {
-            onProgress(file, result);
-          }
-        } catch (err) {
-          // @ffmpeg/ffmpeg rejects with plain strings, so err.message may not exist.
-          // An empty message would make callers treat the failure as a success.
-          const message = (err instanceof Error ? err.message : String(err)) || "Conversion failed";
-          console.error(`Error converting file ${file.name}:`, err);
-          const fileResult = { 
-            file, 
-            result: { url: '', output: '', error: message } 
-          };
-          results.push(fileResult);
-          
-          // Ensure error state is properly set
-          file.isErrored = true;
-          file.isConverted = false;
-          file.isConverting = false;
-          
-          // Emit progress update for error if callback is provided
-          if (onProgress) {
-            onProgress(file, fileResult.result);
-          }
-        }
-      }
-    } catch (error) {
-      console.error('Chunk processing error:', error);
-    }
-  }
-  
-  return results;
+  return {
+    url: URL.createObjectURL(blob),
+    output: `${file.name.replace(/\.[^.]+$/, "")}.${to}`,
+  };
 }

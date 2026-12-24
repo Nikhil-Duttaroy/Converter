@@ -6,10 +6,9 @@ A modern web application for converting media files directly in your browser. Bu
 
 - 🚀 Client-side file conversion using FFmpeg
 - 📁 Supported output formats:
-  - Images: JPG, JPEG, PNG, WebP, SVG
-  - Videos: MP4, M4V, AVI, MOV, WMV, MKV, FLV, OGV, H.264
-  - Audio: MP3, AAC, WMA, FLAC, M4A
-  - Audio from video: MP3, AAC
+  - Images: JPG, JPEG, PNG, WebP, GIF, BMP, ICO, TIF, TIFF, TGA, SVG
+  - Videos: MP4, M4V, MP4V, MOV, WebM, MKV, AVI, WMV, FLV, OGV, 3GP, 3G2, H.264
+  - Audio (also from video): MP3, WAV, OGG, AAC, WMA, FLAC, M4A
 - 💾 Maximum file size: 2GB
 - 🔒 Privacy-focused: All conversion happens locally in your browser
 - 🎨 Modern UI with drag-and-drop support
@@ -61,6 +60,14 @@ pnpm start   # serves out/ locally
 
 There is no Next.js server in production. Deploy the contents of `out/` to any static host.
 
+### Tests
+
+```bash
+pnpm test
+```
+
+The tests build the app, then convert real files to every offered format in Google Chrome, which must be installed.
+
 ## Usage
 
 1. Drag and drop your files into the upload area or click to browse
@@ -72,11 +79,13 @@ There is no Next.js server in production. Deploy the contents of `out/` to any s
 
 ### Video Conversions
 - H.264 encoding with optimized settings
+- VP8 encoding for WebM format
 - Various container formats (MP4, MOV, MKV, etc.)
 
 ### Audio Conversions
 - AAC encoding with 128k bitrate
 - MP3 encoding with 192k bitrate
+- Vorbis encoding for OGG format
 
 ### Image Conversions
 - Web-friendly formats (JPG, PNG, WebP)
