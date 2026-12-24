@@ -1,13 +1,10 @@
-/** @type {import('next').NextConfig} */
-const nextConfig = {
-  images: {
-    remotePatterns: [
-      {
-        protocol: 'http',
-        hostname: 'localhost',
-      },
-    ],
-  },
-}
+import type { NextConfig } from "next";
 
-module.exports = nextConfig
+const nextConfig: NextConfig = {
+  // Everything runs in the browser, so ship static files with no Next.js server.
+  output: "export",
+  // The image optimizer needs a server; previews use local blob URLs anyway.
+  images: { unoptimized: true },
+};
+
+export default nextConfig;
