@@ -1,0 +1,123 @@
+import { test as base, expect, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+const CORE_DIR = path.join(process.cwd(), "node_modules/@ffmpeg/core/dist/umd");
+
+export const fixture = (name: string) => path.join(__dirname, "fixtures", name);
+
+/** Same bytes under a different name, for tests that need several files. */
+export const copyOf = (source: string, name: string, mimeType: string) => ({
+  name,
+  mimeType,
+  buffer: readFileSync(fixture(source)),
+});
+
+export const corruptVideo = (name: string) => ({
+  name,
+  mimeType: "video/mp4",
+  buffer: Buffer.from("this is not a video"),
+});
+
+export const card = (page: Page, name: string) =>
+  page.locator('[data-slot="card"]').filter({ hasText: name });
+
+export const convertButton = (page: Page) =>
+  page.getByRole("button", { name: "Convert Files" });
+
+export const downloadButton = (page: Page, name: string) =>
+  card(page, name).getByRole("button", { name: /^Download/ });
+
+export const upload = (page: Page, files: Parameters<ReturnType<Page["locator"]>["setInputFiles"]>[0]) =>
+  page.locator('input[type="file"]').setInputFiles(files);
+
+export async function chooseFormat(page: Page, name: string, format: string) {
+  await card(page, name).getByRole("combobox").click();
+  await page.getByRole("option", { name: format, exact: true }).click();
+}
+
+export async function download(page: Page, name: string) {
+  const [result] = await Promise.all([
+    page.waitForEvent("download"),
+    downloadButton(page, name).click(),
+  ]);
+  return { filename: result.suggestedFilename(), bytes: readFileSync(await result.path()) };
+}
+
+/** Serves the FFmpeg engine from node_modules instead of the CDN. */
+async function serveEngine(page: Page) {
+  await page.route("https://unpkg.com/@ffmpeg/core@*/dist/umd/*", (route) =>
+    route.fulfill({
+      path: path.join(CORE_DIR, path.basename(new URL(route.request().url()).pathname)),
+      headers: { "access-control-allow-origin": "*" },
+    })
+  );
+}
+
+export interface ProbeResult {
+  decodes: boolean;
+  streams: { type: string; codec: string; width?: number; height?: number }[];
+}
+type Probe = (extension: string, bytes: Buffer) => Promise<ProbeResult>;
+
+// Runs in a web worker: fully decodes a file with FFmpeg and reports its streams.
+const PROBE_WORKER = `
+  importScripts("/ffmpeg-core.js");
+  const ready = createFFmpegCore({
+    mainScriptUrlOrBlob: "/ffmpeg-core.js#" + btoa(JSON.stringify({ wasmURL: "/ffmpeg-core.wasm" })),
+  });
+  onmessage = async ({ data: { extension, base64 } }) => {
+    const core = await ready;
+    const name = "probe." + extension;
+    const lines = [];
+    core.setLogger(({ message }) => lines.push(message));
+    core.FS.writeFile(name, Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
+    const exitCode = core.exec("-nostdin", "-i", name, "-f", "null", "-");
+    core.reset();
+    core.FS.unlink(name);
+    const end = lines.findIndex((l) => l.startsWith("Stream mapping:"));
+    const streams = lines.slice(0, end === -1 ? undefined : end).flatMap((l) => {
+      const match = /Stream #0:\\d+.*?: (Video|Audio): (\\w+)/.exec(l);
+      if (!match) return [];
+      const size = /, (\\d+)x(\\d+)/.exec(l);
+      return [{ type: match[1].toLowerCase(), codec: match[2], ...(size && { width: +size[1], height: +size[2] }) }];
+    });
+    postMessage({ decodes: exitCode === 0, streams });
+  };
+`;
+
+export const test = base.extend<{ page: Page }, { probe: Probe }>({
+  page: async ({ page }, provide) => {
+    await serveEngine(page);
+    await page.goto("/");
+    await provide(page);
+  },
+  probe: [
+    async ({ browser }, provide) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await page.route("http://probe.test/**", (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === "/") return route.fulfill({ contentType: "text/html", body: "<p>probe</p>" });
+        if (pathname === "/worker.js") return route.fulfill({ contentType: "text/javascript", body: PROBE_WORKER });
+        return route.fulfill({ path: path.join(CORE_DIR, path.basename(pathname)) });
+      });
+      await page.goto("http://probe.test/");
+      const worker = await page.evaluateHandle(() => new Worker("/worker.js"));
+      await provide((extension, bytes) =>
+        worker.evaluate(
+          (w, data) =>
+            new Promise<ProbeResult>((resolve) => {
+              w.onmessage = (event) => resolve(event.data);
+              w.postMessage(data);
+            }),
+          { extension, base64: bytes.toString("base64") }
+        )
+      );
+      await context.close();
+    },
+    { scope: "worker" },
+  ],
+});
+
+export { expect };
