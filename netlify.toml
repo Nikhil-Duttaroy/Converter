@@ -1,0 +1,12 @@
+# Security headers for the static site. tests/helpers.ts applies these to every
+# test, so a rule that breaks the app fails `pnpm test`.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    # 'unsafe-inline': Next.js puts inline scripts in exported pages.
+    # 'wasm-unsafe-eval' and blob: run FFmpeg, which is downloaded from unpkg.com.
+    Content-Security-Policy = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: https://unpkg.com; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+    Referrer-Policy = "no-referrer"
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "DENY"

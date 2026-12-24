@@ -11,7 +11,7 @@ A modern web application for converting media files directly in your browser. Bu
   - Audio (also from video): MP3, WAV, OGG, AAC, WMA, FLAC, M4A
 - 💾 Maximum file size: 2GB
 - 🔒 Privacy-focused: All conversion happens locally in your browser
-- 🎨 Modern UI with drag-and-drop support
+- 🎨 Modern UI with drag-and-drop, progress, cancel and previews
 - 📱 Responsive design for all devices
 - ⚡ Fast conversion with optimized FFmpeg settings
 
@@ -35,8 +35,8 @@ A modern web application for converting media files directly in your browser. Bu
 
 1. Clone the repository:
 ```bash
-git clone https://github.com/yourusername/converter.git
-cd converter
+git clone https://github.com/Nikhil-Duttaroy/Converter.git
+cd Converter
 ```
 
 2. Install dependencies:
@@ -60,6 +60,8 @@ pnpm start   # serves out/ locally
 
 There is no Next.js server in production. Deploy the contents of `out/` to any static host.
 
+On Netlify, the security headers come from `netlify.toml`. On another host, configure the same headers there.
+
 ### Tests
 
 ```bash
@@ -71,7 +73,7 @@ The tests build the app, then convert real files to every offered format in Goog
 ## Usage
 
 1. Drag and drop your files into the upload area or click to browse
-2. Select the desired output format for each file
+2. Select the desired output format for each file, or one for all files
 3. Click "Convert Files" to start the conversion
 4. Download your converted files individually or all at once
 
@@ -109,9 +111,11 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
+The FFmpeg engine, [`@ffmpeg/core`](https://www.npmjs.com/package/@ffmpeg/core), is not part of this repository. It is licensed under GPL-2.0-or-later and is downloaded from unpkg.com by the browser. If you host those files yourself, you are distributing them and the GPL's terms apply.
+
 ## Acknowledgments
 
-- [FFmpeg.wasm](https://github.com/ffmpeg/ffmpeg.js) for client-side media processing
+- [FFmpeg.wasm](https://github.com/ffmpegwasm/ffmpeg.wasm) for client-side media processing
 - [Next.js](https://nextjs.org/) for the React framework
 - [TailwindCSS](https://tailwindcss.com/) for styling
 - [Radix UI](https://www.radix-ui.com/) for accessible components
