@@ -4,40 +4,27 @@ export const accepted_files = {
   "image/*": [],
 };
 
+// Output formats offered in the UI. Only list a format once a real conversion to it
+// has been checked end to end. Currently held back:
+//   image: gif, bmp, ico, tif, tiff, raw, tga - saved as JPEG data
+//   video: webm, mp4v, 3gp, 3g2 - wrong codec or container; hevc, 265 - encoder hangs
+//   audio: wav, ogg - encoded as AAC; from video also wma, flac, m4a - video track kept
 export const extensions = {
-  image: [
-    "jpg",
-    "jpeg",
-    "png",
-    "gif",
-    "bmp",
-    "webp",
-    "ico",
-    "tif",
-    "tiff",
-    "svg",
-    "raw",
-    "tga",
-  ],
+  image: ["jpg", "jpeg", "png", "webp", "svg"],
   video: [
     "mp4",
     "m4v",
-    "mp4v",
-    "3gp",
-    "3g2",
     "avi",
     "mov",
     "wmv",
     "mkv",
     "flv",
     "ogv",
-    "webm",
     "h264",
     "264",
-    "hevc",
-    "265",
   ],
-  audio: ["mp3", "wav", "ogg", "aac", "wma", "flac", "m4a"],
+  audio: ["mp3", "aac", "wma", "flac", "m4a"],
+  audioFromVideo: ["mp3", "aac"],
 };
 
 export const MAX_FILE_SIZE = 2000 * 1024 * 1024; // 2GB

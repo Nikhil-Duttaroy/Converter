@@ -156,7 +156,7 @@ const FileCard = ({
                       </TabsContent>
                       <TabsContent value="audio">
                         <div className="grid grid-cols-3 md:grid-cols-2 gap-2 w-fit">
-                          {extensions.audio
+                          {extensions.audioFromVideo
                             .filter((elt) => elt !== file.from) // Exclude the current file format
                             .map((elt, i) => (
                               <div key={i} className="col-span-1 text-center">

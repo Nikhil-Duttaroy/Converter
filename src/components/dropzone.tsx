@@ -31,11 +31,11 @@ const Dropzone = ({}) => {
   /**
    * Reset all state to initial values
    * Used when user wants to convert more files
+   * FFmpeg stays loaded: it is only initialized once, on mount
    */
   const reset = () => {
     setFiles([]);
     setIsHovering(false);
-    setIsFFMPEGLoaded(false);
     setIsConversionCompleted(false);
   };
 

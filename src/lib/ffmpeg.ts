@@ -498,9 +498,15 @@ export async function convertFile(
     await ffmpeg.writeFile(input, await fetchFile(fileData));
 
     const ffmpegCmd = buildFFmpegCommand(to.toLowerCase(), type, input, output, memSettings);
-    await ffmpeg.exec(ffmpegCmd);
+    const exitCode = await ffmpeg.exec(ffmpegCmd);
+    if (exitCode !== 0) {
+      throw new Error(`FFmpeg could not convert this file to ${to} (exit code ${exitCode})`);
+    }
 
     const data = await ffmpeg.readFile(output) as Uint8Array;
+    if (data.length === 0) {
+      throw new Error(`Converting to ${to} produced an empty file`);
+    }
     const blob = new Blob([data], { type: type.split("/")[0] });
     const url = URL.createObjectURL(blob);
 
@@ -551,11 +557,13 @@ export async function convertFiles(
             onProgress(file, result);
           }
         } catch (err) {
-          const error = err as Error;
-          console.error(`Error converting file ${file.name}:`, error);
+          // @ffmpeg/ffmpeg rejects with plain strings, so err.message may not exist.
+          // An empty message would make callers treat the failure as a success.
+          const message = (err instanceof Error ? err.message : String(err)) || "Conversion failed";
+          console.error(`Error converting file ${file.name}:`, err);
           const fileResult = { 
             file, 
-            result: { url: '', output: '', error: error.message } 
+            result: { url: '', output: '', error: message } 
           };
           results.push(fileResult);
           
