@@ -55,7 +55,9 @@ const imageCases = [
   { source: "image.jpg", to: "png", codec: "png" },
 ];
 for (const { source, to, codec } of imageCases) {
-  test(`${source} converts to ${to}`, async ({ page, probe }) => {
+  test(`${source} converts to ${to}`, async ({ page, probe, browserName }) => {
+    // Firefox itself saves WebP files correctly.
+    test.skip(browserName === "firefox" && to === "webp", "Playwright doesn't report WebP downloads in Firefox");
     await upload(page, fixture(source));
     await chooseFormat(page, source, to);
     await convertButton(page).click();
@@ -84,7 +86,7 @@ for (const { source, to, codecs } of mediaCases) {
     await upload(page, fixture(source));
     await chooseFormat(page, source, to);
     await convertButton(page).click();
-    await expect(downloadButton(page, source)).toBeVisible({ timeout: 15_000 });
+    await expect(downloadButton(page, source)).toBeVisible();
     const { filename, bytes } = await download(page, source);
 
     expect(filename).toBe(source.replace(/\w+$/, to));

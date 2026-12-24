@@ -78,14 +78,25 @@ const IMAGE_ARGS: Record<string, string[]> = {
   tif: ["-compression_algo", "lzw"],
   tiff: ["-compression_algo", "lzw"],
   tga: [],
+  webp: ["-c:v", "libwebp", "-quality", "80"],
 };
 
-// Formats the browser can encode itself, without FFmpeg.
+// Formats the browser can encode itself, without FFmpeg. Safari can't encode WebP.
 const CANVAS_FORMATS: Record<string, { mimeType: string; quality?: number }> = {
   jpg: { mimeType: "image/jpeg", quality: 0.92 },
   jpeg: { mimeType: "image/jpeg", quality: 0.92 },
   png: { mimeType: "image/png" },
   webp: { mimeType: "image/webp", quality: 0.8 },
+};
+
+// Safari only plays these when the type is given. It recognizes the other formats itself.
+const PREVIEW_TYPES: Record<string, string> = {
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  "3gp": "video/3gpp",
+  "3g2": "video/3gpp2",
+  aac: "audio/aac",
+  m4a: "audio/mp4",
 };
 
 // Formats without transparency. Transparent areas are filled with white instead of black.
@@ -175,7 +186,7 @@ async function runFfmpeg(
 
     const data = (await ffmpeg.readFile(output)) as Uint8Array;
     if (data.length === 0) throw new Error("FFmpeg produced an empty file");
-    return new Blob([data]);
+    return new Blob([data], { type: PREVIEW_TYPES[to] });
   } catch (cause) {
     signal.throwIfAborted();
     // The library rejects with a string when FFmpeg itself crashed, for example when it
@@ -252,14 +263,18 @@ async function convertImage(file: File, to: string, options: ConversionOptions):
   }
   ctx.drawImage(img, 0, 0);
 
-  if (to in CANVAS_FORMATS) return encodeCanvas(canvas, to);
+  if (to in CANVAS_FORMATS) {
+    const blob = await encodeCanvas(canvas, to);
+    // Browsers return a PNG for a format they can't encode. FFmpeg encodes those below.
+    if (blob.type === CANVAS_FORMATS[to].mimeType) return blob;
+  }
 
   if (to === "svg") {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><image href="${canvas.toDataURL("image/png")}" width="${width}" height="${height}"/></svg>`;
     return new Blob([svg], { type: "image/svg+xml" });
   }
 
-  // The browser can't write the other formats, so FFmpeg encodes them from a PNG.
+  // The browser can't encode the other formats, so FFmpeg does it from a PNG.
   return runFfmpeg(await encodeCanvas(canvas, "png"), "png", to, IMAGE_ARGS[to], options);
 }
 
@@ -270,7 +285,7 @@ async function convertImage(file: File, to: string, options: ConversionOptions):
 export async function convertFile(
   { file, to }: MediaFile,
   options: ConversionOptions
-): Promise<{ url: string; output: string }> {
+): Promise<{ blob: Blob; url: string; output: string }> {
   let blob: Blob;
   if (file.type.startsWith("image/")) {
     blob = await convertImage(file, to, options);
@@ -280,7 +295,9 @@ export async function convertFile(
     blob = await runFfmpeg(file, getFileExtension(file.name), to, args, options);
   }
   return {
-    url: URL.createObjectURL(blob),
+    blob,
+    // With any other type, Firefox renames downloads: "video.m4v" would become "video.mp4".
+    url: URL.createObjectURL(new Blob([blob], { type: "application/octet-stream" })),
     output: `${file.name.replace(/\.[^.]+$/, "")}.${to}`,
   };
 }

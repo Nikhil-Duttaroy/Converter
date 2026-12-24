@@ -33,7 +33,10 @@ export const upload = (page: Page, files: Parameters<ReturnType<Page["locator"]>
 
 export async function chooseFormat(page: Page, name: string, format: string) {
   await card(page, name).getByRole("combobox").click();
-  await page.getByRole("option", { name: format, exact: true }).click();
+  const option = page.getByRole("option", { name: format, exact: true });
+  // Scrolling the list adds an arrow that moves the options, so let it settle before clicking.
+  await option.hover();
+  await option.click();
 }
 
 export async function download(page: Page, name: string) {
